@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101827">
+<title>ArUco Corner Scanner</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1220;--panel:#151f30;--line:#2b3a50;--text:#edf3fb;--muted:#9fb0c5;--accent:#52d6a2;--warn:#ffcc70}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px system-ui,-apple-system,"Segoe UI",sans-serif;padding:env(safe-area-inset-top) 14px env(safe-area-inset-bottom)}
+main{max-width:900px;margin:auto;padding:16px 0 28px}h1{font-size:21px;margin:0 0 5px}.sub{color:var(--muted);font-size:13px;margin-bottom:16px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:13px;margin:12px 0}.video-wrap{position:relative;background:#05080e;border-radius:10px;overflow:hidden;min-height:180px;display:grid;place-items:center}
+video,canvas#overlay{display:block;width:100%;height:auto;max-height:65vh;object-fit:contain}canvas#overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.placeholder{color:var(--muted);padding:50px 15px;text-align:center}
+.controls{display:flex;gap:9px;flex-wrap:wrap;margin-top:12px}button,select{border:1px solid var(--line);border-radius:10px;padding:11px 14px;background:#223149;color:var(--text);font:inherit}button.primary{background:var(--accent);color:#062218;border:0;font-weight:700}button:disabled{opacity:.45}
+.status{font-size:13px;color:var(--muted);margin-top:9px}.status strong{color:var(--accent)}.stats{display:flex;gap:16px;flex-wrap:wrap;color:var(--muted);font-size:13px;margin-top:10px}
+.marker{border:1px solid var(--line);border-radius:11px;padding:11px;margin-top:10px}.marker-head{display:flex;justify-content:space-between;align-items:center;font-weight:700;margin-bottom:8px}.tag{font-size:11px;color:#061d15;background:var(--accent);border-radius:20px;padding:3px 8px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:13px}th,td{text-align:right;padding:7px 5px;border-bottom:1px solid var(--line)}th:first-child,td:first-child{text-align:left}th{color:var(--muted);font-weight:500}.empty{color:var(--muted);text-align:center;padding:18px 5px;font-size:13px}
+.note{color:var(--muted);font-size:12px;line-height:1.6}.error{color:#ff9b9b}.settings{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.settings label{font-size:13px;color:var(--muted)}select{padding:8px}
+</style>
+</head>
+<body><main>
+<h1>ArUco Corner Scanner</h1><div class="sub">スマホのカメラでマーカーを検出し、四隅の画像座標を表示</div>
+<section class="panel">
+<div class="video-wrap" id="videoWrap"><div class="placeholder" id="placeholder">「カメラを起動」を押してください</div><video id="video" playsinline muted hidden></video><canvas id="overlay"></canvas></div>
+<div class="controls"><button class="primary" id="startBtn">カメラを起動</button><button id="stopBtn" disabled>停止</button><button id="csvBtn" disabled>CSV保存</button></div>
+<div class="status" id="status">待機中</div><div class="stats"><span>映像サイズ: <b id="resolution">-</b></span><span>検出数: <b id="count">0</b></span><span>処理FPS: <b id="fps">-</b></span></div>
+</section>
+<section class="panel"><div class="settings"><label>検出辞書 <select id="dict"><option value="4x4">DICT_4X4_50</option></select></label><label><input type="checkbox" id="showIds" checked> ID・座標を映像に表示</label></div><p class="note">座標原点はカメラ映像の左上 (0, 0)。表示映像の拡大率ではなく、元映像のピクセル座標です。</p></section>
+<section class="panel"><strong>検出座標</strong><div id="results"><div class="empty">マーカーが検出されていません</div></div></section>
+<section class="panel"><p class="note">注意：ブラウザのカメラ利用にはHTTPS接続が必要です（localhostを除く）。初回はカメラへのアクセスを許可してください。座標は検出ライブラリが返す四隅の順序 P1～P4 で表示します。これは画像上の「左上・右上」固定順とは限りません。端末・照明・距離・ブレによって検出性能は変わります。</p></section>
+</main>
+<script type="module">
+const $=id=>document.getElementById(id);
+const video=$('video'), overlay=$('overlay'), ctx=overlay.getContext('2d');
+let stream=null, detector=null, running=false, raf=0, lastFps=performance.now(), frames=0, fps=0, latest=[];
+let scratch=document.createElement('canvas'), sctx=scratch.getContext('2d',{willReadFrequently:true});
+function status(msg,err=false){$('status').textContent=msg;$('status').className='status'+(err?' error':'')}
+function resizeOverlay(){if(!video.videoWidth)return;overlay.width=video.videoWidth;overlay.height=video.videoHeight;$('resolution').textContent=`${video.videoWidth} × ${video.videoHeight}`}
+function draw(markers){ctx.clearRect(0,0,overlay.width,overlay.height);const show=$('showIds').checked;
+ for(const m of markers){const pts=m.corners;ctx.lineWidth=Math.max(2,overlay.width/500);ctx.strokeStyle='#52d6a2';ctx.fillStyle='#ffcc70';ctx.beginPath();pts.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));ctx.closePath();ctx.stroke();pts.forEach((p,i)=>{ctx.beginPath();ctx.arc(p.x,p.y,Math.max(4,overlay.width/180),0,Math.PI*2);ctx.fill();if(show){ctx.fillStyle='#fff';ctx.font=`bold ${Math.max(14,overlay.width/55)}px system-ui`;ctx.fillText(`P${i+1}`,p.x+6,p.y-7);ctx.fillStyle='#ffcc70';}});if(show){const x=pts.reduce((a,p)=>a+p.x,0)/4,y=pts.reduce((a,p)=>a+p.y,0)/4;ctx.fillStyle='#52d6a2';ctx.font=`bold ${Math.max(16,overlay.width/45)}px system-ui`;ctx.fillText(`ID ${m.id}`,x+5,y);}}
+}
+function renderResults(markers){$('count').textContent=markers.length;if(!markers.length){$('results').innerHTML='<div class="empty">マーカーが検出されていません</div>';return}
+ $('results').innerHTML=markers.map(m=>`<div class="marker"><div class="marker-head"><span>Marker ID: ${m.id}</span><span class="tag">検出中</span></div><table><thead><tr><th>頂点</th><th>X (px)</th><th>Y (px)</th></tr></thead><tbody>${m.corners.map((p,i)=>`<tr><td>P${i+1}</td><td>${Number(p.x).toFixed(1)}</td><td>${Number(p.y).toFixed(1)}</td></tr>`).join('')}</tbody></table></div>`).join('');
+}
+async function loadDetector(){status('検出ライブラリを読み込み中…');
+ // js-aruco3 ships the OpenCV-compatible DICT_4X4_50 dictionary.
+ const [{Detector,Dictionary},dictModule]=await Promise.all([import('https://esm.sh/js-aruco3@3.0.0'),import('https://esm.sh/js-aruco3@3.0.0/dictionaries/dict-4x4-50')]);
+ const dictData=dictModule.default;detector=new Detector({dictionary:new Dictionary(dictData)});
+}
+async function start(){try{$('startBtn').disabled=true;await loadDetector();stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}}});video.srcObject=stream;video.hidden=false;$('placeholder').hidden=true;await video.play();resizeOverlay();running=true;$('stopBtn').disabled=false;$('csvBtn').disabled=false;status('カメラ稼働中・マーカーを映してください');loop();}catch(e){stop();status(`起動できません: ${e.message||e}`,true);$('startBtn').disabled=false;}}
+function loop(){if(!running)return;if(video.readyState>=2){scratch.width=video.videoWidth;scratch.height=video.videoHeight;sctx.drawImage(video,0,0,scratch.width,scratch.height);try{latest=detector.detect(sctx.getImageData(0,0,scratch.width,scratch.height));draw(latest);renderResults(latest);}catch(e){status(`検出エラー: ${e.message}`,true)}frames++;const now=performance.now();if(now-lastFps>=1000){fps=frames*1000/(now-lastFps);$('fps').textContent=fps.toFixed(1);frames=0;lastFps=now;}}raf=requestAnimationFrame(loop)}
+function stop(){running=false;cancelAnimationFrame(raf);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}video.srcObject=null;video.hidden=true;$('placeholder').hidden=false;ctx.clearRect(0,0,overlay.width,overlay.height);$('stopBtn').disabled=true;$('csvBtn').disabled=true;$('startBtn').disabled=false;$('resolution').textContent='-';$('count').textContent='0';$('fps').textContent='-';latest=[];renderResults([]);}
+function saveCsv(){if(!latest.length)return;const rows=[['timestamp','marker_id','corner','x_px','y_px']];const ts=new Date().toISOString();latest.forEach(m=>m.corners.forEach((p,i)=>rows.push([ts,m.id,`P${i+1}`,p.x,p.y])));const csv='\ufeff'+rows.map(r=>r.join(',')).join('\r\n');const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download=`aruco_corners_${Date.now()}.csv`;a.click();URL.revokeObjectURL(url)}
+$('startBtn').addEventListener('click',start);$('stopBtn').addEventListener('click',stop);$('csvBtn').addEventListener('click',saveCsv);$('showIds').addEventListener('change',()=>draw(latest));window.addEventListener('pagehide',stop);
+if(!navigator.mediaDevices?.getUserMedia){status('このブラウザではカメラ機能を利用できません。HTTPS接続を確認してください。',true)}
+</script>
+</body></html>
